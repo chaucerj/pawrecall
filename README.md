@@ -87,8 +87,8 @@ python3 index.py index                              # incremental reindex (secon
 ~/.claude/projects/**/*.jsonl ─┐
 ~/.codex/sessions/**/*.jsonl  ─┤
 ~/.zcode/cli/rollout/*.jsonl  ─┼─→ index.py ─→ ~/.pawrecall/history.db
-opencode.db / Cursor / Qoder  ─┘       │        ├─ msgs          原文（always on）
-                                       │        ├─ vecs         语义向量（embed.json）
+opencode.db / Cursor / Qoder  ─┤       │        ├─ msgs          原文（always on）
+Open Design / Antigravity dbs ─┘       │        ├─ vecs         语义向量（embed.json）
                                        │        └─ facts        原子事实（facts.json）
                                        ├─ MCP (stdio)   → any agent
                                        ├─ CLI           → you
@@ -150,7 +150,7 @@ view.
 
 | | **pawrecall** | [claude-mem](https://github.com/thedotmack/claude-mem) | [Hy-Memory 2.0](https://github.com/Tencent-Hunyuan/Hy-Memory) | [memex](https://github.com/nicosuave/memex) |
 |---|---|---|---|---|
-| Agents covered | Claude Code, Codex, OpenCode, Cursor, Qoder*, ZCode | many | ~10 (via MemHub) | 10 CLI agents |
+| Agents covered | Claude Code, Codex, OpenCode, Cursor, Qoder*, ZCode, Open Design, Antigravity | many | ~10 (via MemHub) | 10 CLI agents |
 | Memory type | **verbatim + optional distilled facts** | LLM-compressed summaries | distilled (model 30B) | verbatim |
 | Dependencies | **stdlib only** (vectors/facts optional) | runtime + models | GPU / 30B MoE model | Rust binary (brew) |
 | Degraded mode | **plain keyword search, zero config** | n/a | n/a | n/a |
@@ -194,12 +194,17 @@ local models (qwen3:4b class) are enough. Without it, nothing changes.
 **Which sources are indexed?** Currently Claude Code, Codex CLI, OpenCode,
 Cursor (from its global SQLite store, project-mapped via workspace metadata),
 Qoder (session titles, agent memories and continuation summaries — its
-message bodies are client-side encrypted, so only plaintext is indexed), and
+message bodies are client-side encrypted, so only plaintext is indexed),
 ZCode Desktop (from its rollout transcripts `~/.zcode/cli/rollout/*.jsonl`,
 with the project path recovered from environment injections inside the logged
-conversation). Trae
+conversation), Open Design (per-namespace `app.sqlite`, full user/assistant
+messages), and Google Antigravity (from `~/.gemini/antigravity/conversation_summaries.db`:
+its FTS5 table keeps full conversation text chunked into `user_body`/`agent_body`
+columns; the per-conversation `conversations/*.db` files are protobuf and are
+not parsed — replay a session with `index.py read --session <id>`). Trae
 stores chats in an encrypted proprietary database and cannot be indexed; its
-agent can still *search* the index via the CLI fallback.
+agent can still *search* the index via the CLI fallback. Windows `%APPDATA%`
+paths and macOS `~/Library` paths are both probed per source.
 
 \* Qoder: titles/memories/summaries only.
 Adding a new agent = one parser function (~30 lines). PRs welcome.

@@ -80,7 +80,8 @@ cp facts.json.example ~/.pawrecall/facts.json
 
 ## Roadmap
 
-- [x] 数据源：Claude Code / Codex / OpenCode / Cursor / ZCode（全文）；Qoder（会话标题 + Agent 记忆 + 续写摘要，其正文为客户端加密无法解析）；Trae（加密私有库，暂无法索引，但 Trae 的 agent 可通过 CLI 兜底检索其他工具的历史）
+- [x] 数据源：Claude Code / Codex / OpenCode / Cursor / ZCode / Open Design（全文）；Qoder（会话标题 + Agent 记忆 + 续写摘要，其正文为客户端加密无法解析）；Google Antigravity（`conversation_summaries.db` 的 FTS5 chunk 全文，单会话回读走 `index.py read --session <id>`）；Trae（加密私有库，暂无法索引，但 Trae 的 agent 可通过 CLI 兜底检索其他工具的历史）
+- [x] Windows 路径支持：各源 `%APPDATA%` 与 macOS `~/Library` 候选并存，自动探测
 - [x] 混合检索：精确 + 语义向量 RRF 融合（embed.json / Ollama / fastembed 三选一）
 - [x] 蒸馏事实层 + 冲突语义（facts.json，v1.1）
 - [ ] 事实层开放基准：LoCoMo +judge 判答口径出对比数字

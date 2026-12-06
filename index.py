@@ -6,10 +6,13 @@ Sources:
   - Codex:        ~/.codex/sessions/**/*.jsonl
   - OpenCode:     ~/.local/share/opencode/opencode.db
   - ZCode:        ~/.zcode/cli/rollout/*.jsonl
+  - Antigravity:  ~/.gemini/antigravity/conversation_summaries.db (FTS5 chunks)
+  - Cursor / Qoder / Open Design: 各自的 globalStorage / SharedClientCache / namespaces
+    （Windows %APPDATA% 优先，macOS ~/Library 回退）
 
 Usage:
   python3 index.py                 # incremental reindex (fast, skips unchanged files)
-  python3 index.py search 关键词   # quick CLI search [--source claude|codex|opencode|zcode] [--limit N]
+  python3 index.py search 关键词   # quick CLI search [--source claude|codex|opencode|zcode|antigravity] [--limit N]
 """
 import argparse
 import datetime
@@ -20,6 +23,10 @@ import sqlite3
 import sys
 from pathlib import Path
 
+# ._pth 隔离模式的 Python（如 python312._pth）不会把脚本目录放进 sys.path，
+# 导致 lazy import embed/facts 失败——显式补上（server.py 同款修法）
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 HOME = Path.home()
 AI_DIR = HOME / ".pawrecall"
 # PAWRECALL_DB：指向副本库跑评测/基准，绝不碰生产库
@@ -27,16 +34,35 @@ DB_PATH = Path(os.environ.get("PAWRECALL_DB") or AI_DIR / "history.db")
 
 CLAUDE_DIR = HOME / ".claude" / "projects"
 CODEX_DIR = HOME / ".codex" / "sessions"
-OPENCODE_DB = HOME / ".local" / "share" / "opencode" / "opencode.db"
-CURSOR_GLOBAL = HOME / "Library" / "Application Support" / "Cursor" / "User" / "globalStorage" / "state.vscdb"
-CURSOR_WS = HOME / "Library" / "Application Support" / "Cursor" / "User" / "workspaceStorage"
+APPDATA = Path(os.environ.get("APPDATA") or HOME / "AppData" / "Roaming")
+# 多平台路径按 (Windows, macOS) 候选排列，索引时取第一个存在的
+OPENCODE_DBS = (
+    HOME / ".local" / "share" / "opencode" / "opencode.db",
+    APPDATA / "opencode" / "opencode.db",
+)
+CURSOR_GLOBALS = (
+    APPDATA / "Cursor" / "User" / "globalStorage" / "state.vscdb",
+    HOME / "Library" / "Application Support" / "Cursor" / "User" / "globalStorage" / "state.vscdb",
+)
+CURSOR_WSS = (
+    APPDATA / "Cursor" / "User" / "workspaceStorage",
+    HOME / "Library" / "Application Support" / "Cursor" / "User" / "workspaceStorage",
+)
 QODER_DBS = (
+    APPDATA / "Qoder" / "SharedClientCache" / "cache" / "db" / "local.db",
+    APPDATA / "QoderCN" / "SharedClientCache" / "cache" / "db" / "local.db",
     HOME / "Library" / "Application Support" / "Qoder" / "SharedClientCache" / "cache" / "db" / "local.db",
     HOME / "Library" / "Application Support" / "QoderCN" / "SharedClientCache" / "cache" / "db" / "local.db",
 )
 ZCODE_DIR = HOME / ".zcode" / "cli" / "rollout"
 # Open Design：每个 namespace 一份 app.sqlite（WAL），messages 表存全量对话
-OPENDESIGN_NAMESPACES = HOME / "Library" / "Application Support" / "Open Design" / "namespaces"
+OPENDESIGN_NAMESPACES_DIRS = (
+    APPDATA / "Open Design" / "namespaces",
+    HOME / "Library" / "Application Support" / "Open Design" / "namespaces",
+)
+# Antigravity（Google 桌面 agent IDE）：conversations_fts 表按 chunk 存会话全文
+# （user_body/agent_body 列），conversation_summaries 表给标题与工作区路径
+ANTIGRAVITY_DB = HOME / ".gemini" / "antigravity" / "conversation_summaries.db"
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SKIP_PREFIXES = ("<command", "<local-command", "Caveat:", "[Request interrupted", "<system-reminder>", "No response requested")
@@ -296,9 +322,10 @@ def parse_zcode_file(fp):
 
 def index_opencode(con):
     con.execute("DELETE FROM msgs WHERE source='opencode'")
-    if not OPENCODE_DB.exists():
+    odb = next((p for p in OPENCODE_DBS if p.exists()), None)
+    if odb is None:
         return 0
-    sconn = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True)
+    sconn = sqlite3.connect(f"file:{odb}?mode=ro", uri=True)
     q = """
         SELECT s.directory,
                m.session_id,
@@ -315,7 +342,7 @@ def index_opencode(con):
     for directory, sid, role, text, tc in sconn.execute(q):
         txt = clean_text(text)
         if txt:
-            rows.append(("opencode", directory, sid, str(OPENCODE_DB), role or "", ms_to_iso(tc), txt))
+                rows.append(("opencode", directory, sid, str(odb), role or "", ms_to_iso(tc), txt))
     sconn.close()
     insert_rows(con, rows)
     return len(rows)
@@ -330,9 +357,10 @@ def strip_html(s):
 def cursor_project_map():
     """composerId -> project path, via each workspace's composer.composerData."""
     proj_by_composer = {}
-    if not CURSOR_WS.exists():
+    ws_root = next((p for p in CURSOR_WSS if p.exists()), None)
+    if ws_root is None:
         return proj_by_composer
-    for d in CURSOR_WS.iterdir():
+    for d in ws_root.iterdir():
         wj, st = d / "workspace.json", d / "state.vscdb"
         if not wj.exists() or not st.exists():
             continue
@@ -363,16 +391,17 @@ def index_cursor(con):
     """Cursor stores message content globally: composerData:<id> docs hold ordered
     refs (fullConversationHeadersOnly / conversationMap); text lives in separate
     bubbleId:<composerId>:<bubbleId> rows."""
-    if not CURSOR_GLOBAL.exists():
+    cdb = next((p for p in CURSOR_GLOBALS if p.exists()), None)
+    if cdb is None:
         return 0
-    key = str(CURSOR_GLOBAL)
-    st = CURSOR_GLOBAL.stat()
+    key = str(cdb)
+    st = cdb.stat()
     prev = con.execute("SELECT mtime, size FROM files WHERE path=?", (key,)).fetchone()
     if prev and abs(prev[0] - st.st_mtime) < 1 and prev[1] == st.st_size:
         return 0
     con.execute("DELETE FROM msgs WHERE file_path=?", (key,))
     proj_map = cursor_project_map()
-    sconn = sqlite3.connect(f"file:{CURSOR_GLOBAL}?mode=ro", uri=True)
+    sconn = sqlite3.connect(f"file:{cdb}?mode=ro", uri=True)
 
     def bubble_text(cid, bid, ctype):
         row = sconn.execute("SELECT value FROM cursorDiskKV WHERE key=?", (f"bubbleId:{cid}:{bid}",)).fetchone()
@@ -540,7 +569,11 @@ def index_opendesign(con):
     import shutil
     import tempfile
     n = 0
-    for odb in OPENDESIGN_NAMESPACES.glob("*/data/app.sqlite"):
+    ns_globs = []
+    for root in OPENDESIGN_NAMESPACES_DIRS:
+        if root.exists():
+            ns_globs.extend(root.glob("*/data/app.sqlite"))
+    for odb in ns_globs:
         if not odb.exists():
             continue
         key = str(odb)
@@ -589,6 +622,120 @@ def index_opendesign(con):
     return n
 
 
+# ---------------- Antigravity ----------------
+
+def antigravity_ts_ns(ns):
+    """FTS 表的时间列是 Unix 纳秒整数；无值（0/None）返回空串。"""
+    try:
+        if not ns:
+            return ""
+        return datetime.datetime.fromtimestamp(ns / 1e9, datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
+    except Exception:
+        return ""
+
+
+def antigravity_ts_str(v):
+    """summaries 表的时间形如 '2026-12-04 08:04:43.9161221+00:00'（7 位小数秒），
+    归一到 6 位后走 fromisoformat，并转本地时区与其他源一致。"""
+    try:
+        if not v:
+            return ""
+        t = re.sub(r"\.(\d{6})\d*", r".\1", str(v).replace(" ", "T"))
+        dt = datetime.datetime.fromisoformat(t)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone().isoformat(timespec="seconds")
+    except Exception:
+        return ""
+
+
+def index_antigravity(con):
+    """Antigravity：~/.gemini/antigravity/conversation_summaries.db（WAL，应用运行中
+    可能持锁，读临时副本）。conversations_fts 按 chunk 存会话全文：
+    chunk=-1 行是标题元数据（body 为空），chunk>=0 行的 user_body/agent_body 是该段
+    用户/助手消息（多条消息以 \\n 连接，整体入库，不做不可靠的逐条切分）。
+    没有 FTS 内容的会话用 summaries 表的标题兜底（Qoder 的 [会话] 行模式）。"""
+    import shutil
+    import tempfile
+    import urllib.parse
+    if not ANTIGRAVITY_DB.exists():
+        return 0
+    key = str(ANTIGRAVITY_DB)
+    st = ANTIGRAVITY_DB.stat()
+    prev = con.execute("SELECT mtime, size FROM files WHERE path=?", (key,)).fetchone()
+    if prev and abs(prev[0] - st.st_mtime) < 1 and prev[1] == st.st_size:
+        return 0
+    con.execute("DELETE FROM msgs WHERE file_path=?", (key,))
+    tmpdir = tempfile.mkdtemp(prefix="pawrecall-antigravity-")
+    rows = []
+    try:
+        tmp = os.path.join(tmpdir, "conversation_summaries.db")
+        shutil.copy2(ANTIGRAVITY_DB, tmp)
+        for ext in ("-wal", "-shm"):
+            src = key + ext
+            if os.path.exists(src):
+                try:
+                    shutil.copy2(src, tmp + ext)
+                except Exception:
+                    pass
+        try:
+            s = sqlite3.connect(tmp)
+        except Exception:
+            return 0
+        try:
+            # summaries 元数据：conversation_id -> (title, workspace_uris, last_modified_time)
+            meta = {}
+            for cid, title, ws_uris, mtime in s.execute(
+                    "SELECT conversation_id, title, workspace_uris, last_modified_time FROM conversation_summaries"):
+                meta[cid] = (title or "", ws_uris or "", mtime or "")
+
+            def project_of(cid, fts_proj, fts_ws):
+                """优先完整工作区路径（file:///d%3A/opple/x -> d:/opple/x），退回 FTS 名称。"""
+                title, ws_uris, _ = meta.get(cid, ("", "", ""))
+                try:
+                    arr = json.loads(ws_uris)
+                    parts = [urllib.parse.unquote(u.replace("file:///", "")) for u in arr if u]
+                    if parts:
+                        return "; ".join(parts)
+                except Exception:
+                    pass
+                return fts_proj or fts_ws or None
+
+            seen_ids = set()
+            for cid, chunk, ns_mod, ns_step, title, ws, proj, ubody, abody in s.execute(
+                    "SELECT conversation_id, chunk_index, last_modified_time, last_step_created_at, "
+                    "title, workspace, project, user_body, agent_body FROM conversations_fts"):
+                seen_ids.add(cid)
+                ts = antigravity_ts_ns(ns_step or ns_mod) or antigravity_ts_str(meta.get(cid, ("", "", ""))[2])
+                project = project_of(cid, proj, ws)
+                if chunk < 0:  # 标题元数据行：作为会话入口行入库
+                    txt = clean_text(title)
+                    if txt:
+                        rows.append(("antigravity", project, cid, key, "user", ts, f"[Antigravity会话] {txt}"))
+                    continue
+                utxt, atxt = clean_text(ubody), clean_text(abody)
+                if utxt:
+                    rows.append(("antigravity", project, cid, key, "user", ts, utxt))
+                if atxt:
+                    rows.append(("antigravity", project, cid, key, "assistant", ts, atxt))
+            # 无 FTS 内容的会话：只用 summaries 的标题兜底
+            for cid, (title, _ws, _mt) in meta.items():
+                if cid in seen_ids:
+                    continue
+                txt = clean_text(title)
+                if txt:
+                    rows.append(("antigravity", project_of(cid, "", ""), cid, key, "user", "", f"[Antigravity会话] {txt}"))
+        finally:
+            s.close()
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    insert_rows(con, rows)
+    con.execute("INSERT INTO files(path,mtime,size) VALUES(?,?,?) "
+                "ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, size=excluded.size",
+                (key, st.st_mtime, st.st_size))
+    return len(rows)
+
+
 def reindex():
     AI_DIR.mkdir(exist_ok=True)
     con = sqlite3.connect(DB_PATH)
@@ -600,11 +747,12 @@ def reindex():
     n_cursor = index_cursor(con)
     n_qoder = index_qoder(con)
     n_od = index_opendesign(con)
+    n_ag = index_antigravity(con)
     con.commit()
     print("索引完成：")
-    for src, n in (("claude", n_claude), ("codex", n_codex), ("zcode", n_zcode), ("opencode", n_open), ("cursor", n_cursor), ("qoder", n_qoder), ("opendesign", n_od)):
+    for src, n in (("claude", n_claude), ("codex", n_codex), ("zcode", n_zcode), ("opencode", n_open), ("cursor", n_cursor), ("qoder", n_qoder), ("opendesign", n_od), ("antigravity", n_ag)):
         total = con.execute("SELECT COUNT(*) FROM msgs WHERE source=?", (src,)).fetchone()[0]
-        print(f"  {src:9s} 本次新增 {n:6d} 条，库内共 {total:6d} 条")
+        print(f"  {src:11s} 本次新增 {n:6d} 条，库内共 {total:6d} 条")
     con.close()
     # 语义层：有 provider 就增量嵌入新消息（每次限量，避免 LaunchAgent 跑太久；
     # 剩余的下次自动续上。没有 provider 则静默跳过）
@@ -806,6 +954,30 @@ def fmt_sessions(rows):
 MAX_OUTPUT_CHARS = int(os.environ.get("PAWRECALL_MAX_CHARS") or 6000)
 
 
+def read_session(session_id=None, file_path=None, limit=60):
+    """按 session_id 或 file_path 按时间序回读一个会话的全部消息（server.py 同款）。"""
+    if not DB_PATH.exists():
+        return "索引不存在，请先运行: python3 ~/.pawrecall/index.py"
+    if not session_id and not file_path:
+        return "需要 --session <session_id> 或 --file <file_path> 之一。"
+    con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    col, val = ("session_id", session_id) if session_id else ("file_path", file_path)
+    rows = con.execute(
+        f"SELECT source, project, session_id, role, ts, text FROM msgs WHERE {col}=? "
+        "ORDER BY id ASC LIMIT ?", (val, int(limit))).fetchall()
+    con.close()
+    if not rows:
+        return "该 session 在索引中没有消息（可能尚未重新索引）。"
+    home = HOME.as_posix()
+    lines = [f"共 {len(rows)} 条消息：\n"]
+    for src, proj, sid, role, ts, text in rows:
+        proj = (proj or "").replace(home, "~")
+        if len(text) > 600:
+            text = text[:600] + "…"
+        lines.append(f"[{ts}] ({src} · {role} · {proj}) {text}")
+    return "\n\n".join(lines)
+
+
 def fmt_results(results, query):
     if not results:
         return f"没有找到包含「{query}」的历史记录。试试其他关键词，或先运行: python3 ~/.pawrecall/index.py 重新索引。"
@@ -842,12 +1014,16 @@ def main():
     sub.add_parser("index", help="增量重建索引（无参数运行等价）")
     sp = sub.add_parser("search")
     sp.add_argument("query")
-    sp.add_argument("--source", choices=["claude", "codex", "opencode", "cursor", "qoder", "zcode", "opendesign"])
+    sp.add_argument("--source", choices=["claude", "codex", "opencode", "cursor", "qoder", "zcode", "opendesign", "antigravity"])
     sp.add_argument("--project", help="限定项目目录子串，如 'pet' 或完整路径")
     spp = sub.add_parser("sessions", help="按项目/源浏览会话分类目录")
-    spp.add_argument("--source", choices=["claude", "codex", "opencode", "cursor", "qoder", "zcode", "opendesign"])
+    spp.add_argument("--source", choices=["claude", "codex", "opencode", "cursor", "qoder", "zcode", "opendesign", "antigravity"])
     spp.add_argument("--project")
     spp.add_argument("--limit", type=int, default=50)
+    rp = sub.add_parser("read", help="按 session_id / file_path 回读一个会话的全部消息")
+    rp.add_argument("--session", dest="session_id", help="search/sessions 输出里的 session id")
+    rp.add_argument("--file", dest="file_path", help="会话文件路径（如 claude/codex/zcode 的 jsonl）")
+    rp.add_argument("--limit", type=int, default=60)
     sp.add_argument("--limit", type=int, default=10)
     sp.add_argument("--mode", choices=["auto", "exact", "semantic", "facts"], default="auto",
                     help="auto=混合（默认）；exact=仅精确；semantic=仅语义；facts=仅事实层")
@@ -886,6 +1062,8 @@ def main():
             em.backfill(limit=args.limit)
     elif args.cmd == "sessions":
         print(fmt_sessions(list_sessions(getattr(args, "source", None), getattr(args, "project", None), getattr(args, "limit", 50))))
+    elif args.cmd == "read":
+        print(read_session(getattr(args, "session_id", None), getattr(args, "file_path", None), args.limit))
     elif args.cmd == "facts":
         import facts
         if args.facts_cmd == "status":

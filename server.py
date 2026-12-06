@@ -23,14 +23,14 @@ from facts import (facts_search, list_facts, fmt_facts,  # noqa: E402
                    list_conflicts, fmt_conflicts, resolve_conflict)
 
 HOME = Path.home()
-SERVER_INFO = {"name": "pawrecall", "version": "1.2.0"}
+SERVER_INFO = {"name": "pawrecall", "version": "1.3.0"}
 
 TOOLS = [
     {
         "name": "paw_search",
         "description": (
             "Search past AI coding-agent conversations on this machine "
-            "(Claude Code, Codex, OpenCode, Cursor, Qoder, ZCode), regardless of which folder each agent "
+            "(Claude Code, Codex, OpenCode, Cursor, Qoder, ZCode, Antigravity), regardless of which folder each agent "
             "was started in. IMPORTANT scoping rule: pass the current project's directory name "
             "(or path substring) as 'project' to search only that project's history; search "
             "without 'project' (full scan) ONLY when the user explicitly asks for cross-project "
@@ -51,7 +51,7 @@ TOOLS = [
                 "query": {"type": "string", "description": "Keyword / phrase to look for"},
                 "source": {
                     "type": "string",
-                    "enum": ["claude", "codex", "opencode", "cursor", "qoder", "zcode", "opendesign"],
+                    "enum": ["claude", "codex", "opencode", "cursor", "qoder", "zcode", "opendesign", "antigravity"],
                     "description": "Optional: restrict to one tool's logs",
                 },
                 "project": {
@@ -80,7 +80,7 @@ TOOLS = [
             "properties": {
                 "source": {
                     "type": "string",
-                    "enum": ["claude", "codex", "opencode", "cursor", "qoder", "zcode", "opendesign"],
+                    "enum": ["claude", "codex", "opencode", "cursor", "qoder", "zcode", "opendesign", "antigravity"],
                     "description": "Optional: restrict to one tool's logs",
                 },
                 "project": {"type": "string", "description": "Project directory substring"},

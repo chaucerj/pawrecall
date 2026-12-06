@@ -1,17 +1,19 @@
 ---
 name: pawrecall
-description: Search the local cross-agent conversation archive covering every past Claude Code, Codex, OpenCode, Cursor, Qoder, ZCode and Open Design session on this machine, regardless of which directory each agent was started in. Hybrid retrieval = exact keyword matching fused with semantic vector search (RRF), plus a distilled fact layer (decisions / preferences / constraints) ranked above raw transcripts. Use when the user refers to previous conversations or prior decisions — e.g. 之前/上次/上回/记得/聊过/讨论过/以前, "we discussed this before", "I remember talking about X", "what did we decide last time" — or when a task needs context or conclusions from earlier sessions with any AI tool.
+description: Search the local cross-agent conversation archive covering every past Claude Code, Codex, OpenCode, Cursor, Qoder, ZCode, Open Design and Google Antigravity session on this machine, regardless of which directory each agent was started in. Hybrid retrieval = exact keyword matching fused with semantic vector search (RRF), plus a distilled fact layer (decisions / preferences / constraints) ranked above raw transcripts. Use when the user refers to previous conversations or prior decisions — e.g. 之前/上次/上回/记得/聊过/讨论过/以前, "we discussed this before", "I remember talking about X", "what did we decide last time" — or when a task needs context or conclusions from earlier sessions with any AI tool.
 ---
 
 # search-ai-history
 
-检索本机所有 AI agent（Claude Code / Codex / OpenCode / Cursor / Qoder / ZCode / Open Design）的历史对话。索引按会话启动路径无关的方式统一存储，任何目录下都能查。
+检索本机所有 AI agent（Claude Code / Codex / OpenCode / Cursor / Qoder / ZCode / Open Design / Antigravity）的历史对话。索引按会话启动路径无关的方式统一存储，任何目录下都能查。
 
 ## 数据源
 
 - 统一索引：`~/.pawrecall/history.db`（SQLite，4 万+ 条消息）
 - 由 LaunchAgent 每 30 分钟自动增量更新（含增量向量嵌入，见下）
 - 只含对话文字（用户消息 + agent 回复），不含工具输出的日志
+- **Antigravity**（谷歌桌面 agent IDE）：读 `~/.gemini/antigravity/conversation_summaries.db` 的 FTS5 表（会话全文按 chunk 存于 user_body/agent_body 列；每个会话的 `conversations/*.db` 是 protobuf 格式，不解析）。会话没有独立文件，回读全文走 `paw_read` / `index.py read --session <id>`
+- **Windows 提示**：各源的 Windows 路径（`%APPDATA%`）与 macOS 路径均在候选列表里，自动取存在者。另注意嵌入式 Python（`python3XX._pth`）不把脚本目录放进 sys.path，index.py 已自带修复，直接运行即可
 
 ## 检索模式（paw_search 的 mode 参数）
 
@@ -31,7 +33,9 @@ description: Search the local cross-agent conversation archive covering every pa
 ## 兜底方式：CLI（MCP 工具不可用时，用 bash 执行）
 
 ```bash
-python3 ~/.pawrecall/index.py search "关键词" [--mode auto|exact|semantic|facts] [--source claude|codex|opencode|cursor|qoder|zcode|opendesign] [--limit 20]
+python3 ~/.pawrecall/index.py search "关键词" [--mode auto|exact|semantic|facts] [--source claude|codex|opencode|cursor|qoder|zcode|opendesign|antigravity] [--limit 20]
+python3 ~/.pawrecall/index.py sessions [--source antigravity] [--project 关键字]   # 会话分类目录
+python3 ~/.pawrecall/index.py read --session <session_id>    # 回读整个会话（antigravity 会话只有这条路）
 python3 ~/.pawrecall/index.py facts status    # 事实层状态
 python3 ~/.pawrecall/index.py facts run       # 手动补一轮事实提取（--sessions N 限量）
 python3 ~/.pawrecall/index.py embed --status  # 语义层状态
@@ -56,7 +60,7 @@ python3 ~/.pawrecall/eval.py                  # 检索回归评测
 0. **作用域优先（数据隔离）**：默认传 `project=<当前目录名或项目路径子串>` 只搜当前项目的历史，避免扫描其他项目；仅当用户明确要求"跨项目/全局"时才省略 project。浏览某项目聊过什么用 `paw_sessions` / `paw_facts`，需要精确回放单次会话用 `paw_read`
 1. 从用户需求中提炼 1-3 个**会真实出现在对话原文里**的关键词（中英文均可）。原文关键词用 `exact`；描述性/改述性问题用 `auto` 或 `semantic`；"上次怎么定的/为什么这么改"优先 `auto`（事实层命中会排最前）
 2. `paw_search` 检索，向用户呈现结果时注明出处（哪个工具、哪个项目路径、什么时间）；`★事实` 条目注明"提取自某会话"
-3. 需要完整上下文时用 `paw_read` 深入该次会话
+3. 需要完整上下文时用 `paw_read` 深入该次会话（CLI 兜底：`index.py read --session <id>`；antigravity 会话只能这样回读）
 4. 0 结果时的处理顺序：
    - 换同义词 / 更具体的词重试（精确 0 结果时换 `auto`/`semantic` 模式重试效果最好）
    - 怀疑索引过期（用户刚聊完不久）：先运行 `python3 ~/.pawrecall/index.py`（增量，秒级）再检索
